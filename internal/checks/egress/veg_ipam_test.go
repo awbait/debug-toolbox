@@ -25,7 +25,7 @@ func TestVEGAddressOutOfRangeAndMisalignedSelector(t *testing.T) {
 	// 1) VEG externalIP 10.193.98.205 is outside egress-vip CIDR (10.193.97.0/24)
 	// 2) VEG selectors target sender NS nbox-app directly (without podSelector) instead of waypoint
 	// 3) VEG pod is Pending with AcquireAddressFailed (AddressOutOfRange) + FailedCreatePodSandbox (no address allocated)
-	f.On("kubectl get vpcegressgateways.kubeovn.io -A -o json",
+	f.On("kubectl get vpc-egress-gateways.kubeovn.io -A -o json",
 		`{"items":[{"metadata":{"name":"ed-dev-veg-nbox-vip","namespace":"nbox-dev-ns-veg-vip"},"spec":{"vpc":"ovn-cluster","replicas":1,"internalSubnet":"ovn-default","externalSubnet":"egress-vip","externalIPs":["10.193.98.205"],"selectors":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"nbox-app"}}}]},"status":{"ready":false,"phase":"Pending"}}]}`)
 	f.On("kubectl get subnets.kubeovn.io -o json",
 		`{"items":[{"metadata":{"name":"ovn-default"},"spec":{"cidrBlock":"172.30.0.0/16","gateway":"172.30.0.1"}},{"metadata":{"name":"nbox-dev-subnet-egw-eg"},"spec":{"cidrBlock":"172.19.20.0/28","private":false,"namespaces":["nbox-dev-ns-egw-eg"]}},{"metadata":{"name":"nbox-dev-subnet-veg-vip"},"spec":{"cidrBlock":"172.19.21.0/29","private":false,"namespaces":["nbox-dev-ns-veg-vip"]}},{"metadata":{"name":"egress-vip"},"spec":{"cidrBlock":"10.193.97.0/24","gateway":"10.193.97.1","provider":"egress-vip.kube-system"}}]}`)
@@ -83,7 +83,7 @@ func TestVEGSubnetMissingExcludedGatewayAndCollision(t *testing.T) {
 	f2 := baseHealthyMeshEgressRunner()
 	f2.On("kubectl get subnets.kubeovn.io -o json",
 		`{"items":[{"metadata":{"name":"nbox-dev-subnet-egw-eg"},"spec":{"cidrBlock":"172.19.20.0/28","private":false,"namespaces":["nbox-dev-ns-egw-eg"]}},{"metadata":{"name":"nbox-dev-subnet-veg-vip"},"spec":{"cidrBlock":"172.19.21.0/29","private":false,"namespaces":["nbox-dev-ns-veg-vip"]}},{"metadata":{"name":"egress-vip"},"spec":{"cidrBlock":"10.193.97.0/24","gateway":"10.193.97.1","excludeIps":["10.193.97.0..10.193.97.10"]}}]}`)
-	f2.On("kubectl get vpcegressgateways.kubeovn.io -A -o json",
+	f2.On("kubectl get vpc-egress-gateways.kubeovn.io -A -o json",
 		`{"items":[`+
 			`{"metadata":{"name":"ed-dev-veg-nbox-vip","namespace":"nbox-dev-ns-veg-vip"},"spec":{"vpc":"ovn-cluster","replicas":1,"externalSubnet":"egress-vip","externalIPs":["10.193.97.5"],"selectors":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"nbox-dev-ns-egw-eg"}},"podSelector":{"matchLabels":{"gateway.networking.k8s.io/gateway-name":"ed-dev-wp-nbox-eg"}}}]},"status":{"ready":true}},`+
 			`{"metadata":{"name":"ed-dev-veg-other","namespace":"other-veg"},"spec":{"vpc":"ovn-cluster","replicas":1,"externalSubnet":"egress-vip","externalIPs":["10.193.97.5"]},"status":{"ready":true}}`+
@@ -128,7 +128,7 @@ func TestVEGSubnetMissingExcludedGatewayAndCollision(t *testing.T) {
 
 func TestVEGPodFailedSchedulingEvent(t *testing.T) {
 	f := baseHealthyMeshEgressRunner()
-	f.On("kubectl get vpcegressgateways.kubeovn.io -A -o json",
+	f.On("kubectl get vpc-egress-gateways.kubeovn.io -A -o json",
 		`{"items":[{"metadata":{"name":"ed-dev-veg-nbox-vip","namespace":"nbox-dev-ns-veg-vip"},"spec":{"vpc":"ovn-cluster","replicas":1,"externalSubnet":"egress-vip","externalIPs":["10.193.97.5"],"selectors":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"nbox-dev-ns-egw-eg"}},"podSelector":{"matchLabels":{"gateway.networking.k8s.io/gateway-name":"ed-dev-wp-nbox-eg"}}}]},"status":{"ready":false}}]}`)
 	f.On("kubectl get pods -n nbox-dev-ns-veg-vip -l ovn.kubernetes.io/vpc-egress-gateway=ed-dev-veg-nbox-vip -o json",
 		`{"items":[{"metadata":{"name":"ed-dev-veg-nbox-vip-0","namespace":"nbox-dev-ns-veg-vip"},"status":{"phase":"Pending"}}]}`)
