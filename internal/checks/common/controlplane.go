@@ -9,9 +9,24 @@ import (
 	"github.com/awbait/debug-toolbox/internal/report"
 )
 
+// ControlPlaneInfo holds discovered Istio Ambient control plane pods.
+type ControlPlaneInfo struct {
+	ZtunnelNS   string
+	ZtunnelPods []k8s.Pod
+	CNINS       string
+	CNIPods     []k8s.Pod
+}
+
 // CheckControlPlane verifies core Istio Ambient & platform components.
 func CheckControlPlane(ctx context.Context, c *k8s.Client, r *report.Report, fullCluster bool) (ztunnelNS string, ztunnelPods []k8s.Pod) {
+	info := CheckControlPlaneInfo(ctx, c, r, fullCluster)
+	return info.ZtunnelNS, info.ZtunnelPods
+}
+
+// CheckControlPlaneInfo verifies core Istio Ambient & platform components and returns discovered ztunnel and istio-cni pods.
+func CheckControlPlaneInfo(ctx context.Context, c *k8s.Client, r *report.Report, fullCluster bool) ControlPlaneInfo {
 	const layer = "Control Plane"
+	var info ControlPlaneInfo
 
 	// 1. istiod
 	istiodPods, err := c.ListPods(ctx, "istio-system", "app=istiod")
@@ -36,7 +51,9 @@ func CheckControlPlane(ctx context.Context, c *k8s.Client, r *report.Report, ful
 	}
 
 	// 2. ztunnel (auto-detect namespace: ztunnel vs istio-system)
-	ztunnelNS, ztunnelPods, err = c.DetectZtunnelNamespace(ctx)
+	ztunnelNS, ztunnelPods, err := c.DetectZtunnelNamespace(ctx)
+	info.ZtunnelNS = ztunnelNS
+	info.ZtunnelPods = ztunnelPods
 	if err != nil {
 		r.Fail("cp-ztunnel", layer, "ztunnel", "ztunnel DaemonSet",
 			fmt.Sprintf("failed to find ztunnel pods: %v", err),
@@ -75,6 +92,8 @@ func CheckControlPlane(ctx context.Context, c *k8s.Client, r *report.Report, ful
 	} else {
 		ready := countReady(cniPods)
 		ns := cniPods[0].Metadata.Namespace
+		info.CNINS = ns
+		info.CNIPods = cniPods
 		r.Metadata["istio_cni_namespace"] = ns
 		if ready < len(cniPods) {
 			r.Warn("cp-istio-cni", layer, ns+"/istio-cni-node", "istio-cni DaemonSet",
@@ -87,7 +106,7 @@ func CheckControlPlane(ctx context.Context, c *k8s.Client, r *report.Report, ful
 	}
 
 	if !fullCluster {
-		return ztunnelNS, ztunnelPods
+		return info
 	}
 
 	// 4. Mesh-wide PeerAuthentication
@@ -136,7 +155,7 @@ func CheckControlPlane(ctx context.Context, c *k8s.Client, r *report.Report, ful
 		} else {
 			r.Warn("cp-kyverno-veg", layer, "ClusterPolicy", "Kyverno VEG guard policy",
 				"no Kyverno ClusterPolicy matching veg/vpc-egress-gateway found",
-				"Install vpc-egress-gateway-exclude-ambient ClusterPolicy so kube-ovn VEG pods are never captured by ambient")
+				"Install vpc-egress-gateway-exclude-ambient and veg-namespace-no-mesh ClusterPolicies so kube-ovn VEG pods and namespaces are never captured by ambient")
 		}
 	}
 
@@ -159,7 +178,7 @@ func CheckControlPlane(ctx context.Context, c *k8s.Client, r *report.Report, ful
 	checkOptionalComponent(ctx, c, r, "cp-cert-manager", layer, "cert-manager", "", "cert-manager")
 	checkOptionalComponent(ctx, c, r, "cp-eso", layer, "external-secrets", "", "External Secrets Operator")
 
-	return ztunnelNS, ztunnelPods
+	return info
 }
 
 func checkOptionalComponent(ctx context.Context, c *k8s.Client, r *report.Report, id, layer, ns, sel, title string) {

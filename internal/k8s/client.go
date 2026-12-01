@@ -281,15 +281,21 @@ func (c *Client) ListExternalSecrets(ctx context.Context, namespace string) ([]E
 }
 
 func (c *Client) ListVpcEgressGateways(ctx context.Context, namespace string) ([]VpcEgressGateway, error) {
-	args := []string{"vpcegressgateways.kubeovn.io"}
-	if namespace == "" {
-		args = append(args, "-A")
-	} else {
-		args = append(args, "-n", namespace)
+	scopeArgs := []string{"-A"}
+	if namespace != "" {
+		scopeArgs = []string{"-n", namespace}
 	}
 	var list List[VpcEgressGateway]
-	err := c.GetJSON(ctx, &list, args...)
-	return list.Items, err
+	err := c.GetJSON(ctx, &list, append([]string{"vpc-egress-gateways.kubeovn.io"}, scopeArgs...)...)
+	if err == nil || IsForbidden(err) {
+		return list.Items, err
+	}
+	// Fallback to legacy/non-hyphenated plural if CRD name differs or older mocks are used.
+	var fallback List[VpcEgressGateway]
+	if err2 := c.GetJSON(ctx, &fallback, append([]string{"vpcegressgateways.kubeovn.io"}, scopeArgs...)...); err2 == nil {
+		return fallback.Items, nil
+	}
+	return nil, err
 }
 
 func (c *Client) ListSubnets(ctx context.Context) ([]Subnet, error) {

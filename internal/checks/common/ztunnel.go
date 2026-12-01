@@ -11,7 +11,10 @@ import (
 	"github.com/awbait/debug-toolbox/internal/report"
 )
 
-var ztunnelErrPattern = regexp.MustCompile(`(?i)(error|deny|denied|rbac|reject|reset|timeout|refused|503|no matching|failed)`)
+var (
+	ztunnelErrPattern = regexp.MustCompile(`(?i)(\berror\b|deny|denied|rbac|reject|reset|timeout|refused|http status 503|\bstatus[= ]503\b|no matching|failed|destination disconnected)`)
+	ztunnel503Pattern = regexp.MustCompile(`(?i)(http status 503|\bstatus[= ]503\b)`)
+)
 
 // InspectZtunnelForNodes checks ztunnel logs on specific nodes, filtered by keywords/IPs/namespaces.
 func InspectZtunnelForNodes(
@@ -47,6 +50,7 @@ func InspectZtunnelForNodes(
 	var policyRejections int
 	var strictMtlsDenies int
 	var hbone503 int
+	var destDisconnected int
 
 	for _, zp := range matchedPods {
 		logs, err := c.PodLogs(ctx, ztunnelNS, zp.Metadata.Name, "", since, 500)
@@ -63,8 +67,11 @@ func InspectZtunnelForNodes(
 			if strings.Contains(low, "istio_converted_static_strict") {
 				strictMtlsDenies++
 			}
-			if strings.Contains(low, "503") || strings.Contains(low, "http status 503") {
+			if ztunnel503Pattern.MatchString(line) {
 				hbone503++
+			}
+			if strings.Contains(low, "destination disconnected") {
+				destDisconnected++
 			}
 			evidence = append(evidence, fmt.Sprintf("[%s@%s] %s", zp.Metadata.Name, zp.Spec.NodeName, line))
 		}
@@ -89,6 +96,9 @@ func InspectZtunnelForNodes(
 	}
 	if hbone503 > 0 {
 		hints = append(hints, "HBONE 503 from waypoint/peer: check waypoint filter_chain_matcher VIPs (duplicate ServiceEntry across namespaces?) and upstream connectivity")
+	}
+	if destDisconnected > 0 {
+		hints = append(hints, "Destination closed connection mid-handshake (destination disconnected): check waypoint upstream and verify VEG pod is not captured/flapped into ambient mesh (inspect istio-cni-node logs)")
 	}
 	if len(hints) == 0 {
 		hints = append(hints, "Review the ztunnel error lines above to pinpoint the failing hop (timeout -> NetworkPolicy/OVN; immediate reset -> AuthorizationPolicy/waypoint)")

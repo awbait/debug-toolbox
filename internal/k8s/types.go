@@ -11,12 +11,22 @@ type OwnerReference struct {
 	Controller *bool  `json:"controller,omitempty"`
 }
 
+type ManagedFieldEntry struct {
+	Manager     string          `json:"manager,omitempty"`
+	Operation   string          `json:"operation,omitempty"`
+	APIVersion  string          `json:"apiVersion,omitempty"`
+	Time        string          `json:"time,omitempty"`
+	Subresource string          `json:"subresource,omitempty"`
+	FieldsV1    json.RawMessage `json:"fieldsV1,omitempty"`
+}
+
 type ObjectMeta struct {
-	Name            string            `json:"name"`
-	Namespace       string            `json:"namespace,omitempty"`
-	Labels          map[string]string `json:"labels,omitempty"`
-	Annotations     map[string]string `json:"annotations,omitempty"`
-	OwnerReferences []OwnerReference  `json:"ownerReferences,omitempty"`
+	Name            string              `json:"name"`
+	Namespace       string              `json:"namespace,omitempty"`
+	Labels          map[string]string   `json:"labels,omitempty"`
+	Annotations     map[string]string   `json:"annotations,omitempty"`
+	OwnerReferences []OwnerReference    `json:"ownerReferences,omitempty"`
+	ManagedFields   []ManagedFieldEntry `json:"managedFields,omitempty"`
 }
 
 type Condition struct {

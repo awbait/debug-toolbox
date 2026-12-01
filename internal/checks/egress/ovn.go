@@ -11,8 +11,9 @@ import (
 )
 
 var (
-	ovn29100Regex  = regexp.MustCompile(`29100\s+(.+?)\s+reroute\s+(\S+)`)
-	vegGroupRegex  = regexp.MustCompile(`\$(VEG\.[A-Za-z0-9._-]+)`)
+	ovn29100Regex         = regexp.MustCompile(`29100\s+(.+?)\s+reroute\s+(\S+)`)
+	vegGroupRegex         = regexp.MustCompile(`\$(VEG\.[A-Za-z0-9._-]+)`)
+	ztunnelListenPortExpr = regexp.MustCompile(`:(15001|15006|15008|15053)(\s|$)`)
 )
 
 // CheckOVNAndVEGRuntime inspects live OVN router 29100 policy rules, port_group/address_set,
@@ -48,11 +49,43 @@ func CheckOVNAndVEGRuntime(
 			r.Fail("veg-iprule-"+vp.Metadata.Name, layer, vp.Metadata.Namespace+"/"+vp.Metadata.Name,
 				"VEG pod ambient interception (ip rule)",
 				"VEG pod netns contains istio-cni rule `fwmark 0x111/0xfff lookup 100` — ztunnel is intercepting transit traffic!",
-				"Ensure VEG namespace has NO istio.io/dataplane-mode=ambient, add Kyverno mutate istio.io/dataplane-mode=none for VEG pods, and recreate the VEG pod",
+				"Ensure VEG namespace has NO istio.io/dataplane-mode=ambient, install Kyverno ClusterPolicies vpc-egress-gateway-exclude-ambient and veg-namespace-no-mesh, and recreate the VEG pod",
 				strings.TrimSpace(res.Stdout))
 		} else {
 			r.Pass("veg-iprule-"+vp.Metadata.Name, layer, vp.Metadata.Namespace+"/"+vp.Metadata.Name,
 				"VEG pod ip rule check", "clean (no istio-cni fwmark 0x111 redirection rules)")
+		}
+
+		// 1b. Check VEG pod `ss -tln` for hidden ztunnel LISTEN sockets injected via setns()
+		// (ports 15001/15006/15008/15053 are invisible to `ps` inside the VEG container).
+		ssRes, ssErr := c.PodExec(ctx, vp.Metadata.Namespace, vp.Metadata.Name, "gateway", "ss", "-tln")
+		if ssErr != nil {
+			ssRes, ssErr = c.PodExec(ctx, vp.Metadata.Namespace, vp.Metadata.Name, "", "ss", "-tln")
+		}
+		if ssErr != nil {
+			r.Info("veg-ztunnel-sockets-"+vp.Metadata.Name, layer, vp.Metadata.Namespace+"/"+vp.Metadata.Name,
+				"VEG pod hidden ztunnel sockets (ss -tln)", fmt.Sprintf("skipped (exec error: %v)", ssErr))
+		} else {
+			var ztunnelSockets []string
+			for _, raw := range strings.Split(ssRes.Stdout, "\n") {
+				line := strings.TrimSpace(raw)
+				if line == "" || strings.HasPrefix(strings.ToUpper(line), "STATE") {
+					continue
+				}
+				if ztunnelListenPortExpr.MatchString(line) {
+					ztunnelSockets = append(ztunnelSockets, line)
+				}
+			}
+			if len(ztunnelSockets) > 0 {
+				r.Fail("veg-ztunnel-sockets-"+vp.Metadata.Name, layer, vp.Metadata.Namespace+"/"+vp.Metadata.Name,
+					"VEG pod hidden ztunnel sockets (ss -tln)",
+					fmt.Sprintf("VEG pod netns has %d active ztunnel LISTEN socket(s) (15001/15006/15008/15053) injected via setns() — ambient interception is active and resets transit traffic (SYN-ACK + RST / EOF)!", len(ztunnelSockets)),
+					"Remove ambient label from VEG namespace, install Kyverno ClusterPolicies vpc-egress-gateway-exclude-ambient (pod mutate) and veg-namespace-no-mesh (Enforce), and recreate VEG pod",
+					ztunnelSockets...)
+			} else {
+				r.Pass("veg-ztunnel-sockets-"+vp.Metadata.Name, layer, vp.Metadata.Namespace+"/"+vp.Metadata.Name,
+					"VEG pod hidden ztunnel sockets (ss -tln)", "clean (no ztunnel 15001/15006/15008/15053 listeners in VEG netns)")
+			}
 		}
 		break
 	}
@@ -99,7 +132,7 @@ func CheckOVNAndVEGRuntime(
 			continue
 		}
 		matchExpr := m[1]
-		nextHop := m[2]
+		nextHop := strings.TrimRight(m[2], ",")
 		if len(vegIPs) > 0 && !vegIPs[nextHop] {
 			continue
 		}

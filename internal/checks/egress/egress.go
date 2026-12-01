@@ -43,7 +43,8 @@ func Run(ctx context.Context, c *k8s.Client, opts Options) *report.Report {
 	r := report.New(opts.Version, "egress", opts.Namespace, opts.Name, opts.Probe)
 
 	// Layer 1: Control plane
-	ztunnelNS, ztunnelPods := common.CheckControlPlane(ctx, c, r, false)
+	cp := common.CheckControlPlaneInfo(ctx, c, r, false)
+	ztunnelNS, ztunnelPods, cniPods := cp.ZtunnelNS, cp.ZtunnelPods, cp.CNIPods
 
 	// Discover connected egress resources (senders NS <-> waypoint NS <-> VEG NS)
 	allSEs, errSE := c.ListServiceEntries(ctx, "")
@@ -145,14 +146,18 @@ func Run(ctx context.Context, c *k8s.Client, opts Options) *report.Report {
 
 	// --- Layer 3: VpcEgressGateway Invariants & Pods ---
 	var vegPods []k8s.Pod
+	var vegNSObj *k8s.Namespace
 	var wpPods []k8s.Pod
+	var inspectedVEG *k8s.VpcEgressGateway
 	if topo.VEG != nil {
-		vegPods = checkVpcEgressGateway(ctx, c, r, *topo.VEG, allVEGs, subnetByName, subnetsByNS, ambientNS, topo.Mode)
+		inspectedVEG = topo.VEG
+		vegPods, vegNSObj = checkVpcEgressGateway(ctx, c, r, *topo.VEG, allVEGs, subnetByName, subnetsByNS, ambientNS, topo.Mode)
 	} else if misaligned, matchedSenders := findMisalignedMeshVEG(topo, allVEGs, subnetsByNS); misaligned != nil {
 		reportMisalignedMeshVEG(r, *misaligned, *topo.Waypoint, matchedSenders)
 		// Still inspect the misaligned VEG (subnets, externalIPs, pod IPAM events, ambient capture)
 		// so all root causes surface in a single run.
-		vegPods = checkVpcEgressGateway(ctx, c, r, *misaligned, allVEGs, subnetByName, subnetsByNS, ambientNS, topo.Mode)
+		inspectedVEG = misaligned
+		vegPods, vegNSObj = checkVpcEgressGateway(ctx, c, r, *misaligned, allVEGs, subnetByName, subnetsByNS, ambientNS, topo.Mode)
 	} else {
 		r.Warn("veg-missing", "VpcEgressGateway", "ns/"+opts.Namespace, "VpcEgressGateway",
 			"no VpcEgressGateway found selecting this waypoint/namespace (external traffic will exit via node SNAT, not a fixed VIP)",
@@ -174,7 +179,14 @@ func Run(ctx context.Context, c *k8s.Client, opts Options) *report.Report {
 
 	// --- Layer 5: Kube-OVN Live Router & VEG Runtime ---
 	if topo.VEG != nil {
-		CheckOVNAndVEGRuntime(ctx, c, r, *topo.VEG, vegPods, wpPods, topo.Mode)
+		expectedWPPods := wpPods
+		if topo.Mode == "mesh" {
+			expectedWPPods = collectVEGSelectedWaypointPods(ctx, c, *topo.VEG, topo.Waypoint, wpPods)
+		}
+		CheckOVNAndVEGRuntime(ctx, c, r, *topo.VEG, vegPods, expectedWPPods, topo.Mode)
+	}
+	if inspectedVEG != nil {
+		checkVEGAmbientFlapping(ctx, c, r, *inspectedVEG, vegNSObj, vegPods, cniPods, opts.Since)
 	}
 
 	// --- Layer 6: ztunnel Logs ---
@@ -356,23 +368,34 @@ func checkVpcEgressGateway(
 	subnetsByNS map[string][]k8s.Subnet,
 	ambientNS map[string]bool,
 	mode string,
-) []k8s.Pod {
+) ([]k8s.Pod, *k8s.Namespace) {
 	const layer = "VpcEgressGateway"
 	vegNS := veg.Metadata.Namespace
 	vegRes := vegNS + "/" + veg.Metadata.Name
 
 	// 1. VEG namespace MUST NEVER have ambient enabled!
+	var vegNSObj *k8s.Namespace
 	nsObj, err := c.GetNamespace(ctx, vegNS)
 	if err == nil {
+		nsCopy := nsObj
+		vegNSObj = &nsCopy
 		if nsObj.Metadata.Labels[common.LabelDataplaneMode] == "ambient" {
 			r.Fail("veg-ns-ambient", layer, "ns/"+vegNS, "VEG namespace ambient exclusion",
-				fmt.Sprintf("VEG namespace %s has istio.io/dataplane-mode=ambient! Ambient interception breaks transit eth0/net1 SNAT pods (TLS hangs after ClientHello)", vegNS),
-				"Move VpcEgressGateway into a dedicated non-mesh namespace (serviceMesh.never=true) and ensure Kyverno sets istio.io/dataplane-mode: none on VEG pods")
+				fmt.Sprintf("VEG namespace %s has istio.io/dataplane-mode=ambient! Ambient interception breaks transit eth0/net1 SNAT pods (TLS hangs/RSTs after ClientHello)", vegNS),
+				"Move VpcEgressGateway into a dedicated non-mesh namespace (serviceMesh.never=true) and install Kyverno ClusterPolicies vpc-egress-gateway-exclude-ambient and veg-namespace-no-mesh")
 		} else {
 			r.Pass("veg-ns-ambient", layer, "ns/"+vegNS, "VEG namespace ambient exclusion",
 				"VEG namespace is outside ambient mesh")
 		}
+		if nsObj.Metadata.Labels[common.LabelDiscovery] == "enabled" {
+			r.Warn("veg-ns-discovery", layer, "ns/"+vegNS, "VEG namespace discovery label",
+				fmt.Sprintf("VEG namespace %s carries %s=enabled — non-mesh VEG namespaces should not opt into Istio discovery", vegNS, common.LabelDiscovery),
+				fmt.Sprintf("Remove label %s from namespace %s", common.LabelDiscovery, vegNS))
+		}
 	}
+
+	// 1b. Check Kyverno VEG guard policies (best-effort; skipped silently if Kyverno CRD unavailable)
+	checkVEGKyvernoGuard(ctx, c, r, layer, vegRes)
 
 	// 2. VEG namespace subnet must be non-private (private: false)
 	for _, sn := range subnetsByNS[vegNS] {
@@ -449,7 +472,7 @@ func checkVpcEgressGateway(
 		r.Fail("veg-pods", layer, vegRes, "VEG pods",
 			fmt.Sprintf("0 VEG pods found in namespace %s", vegNS),
 			"Check VEG Deployment, ResourceQuota (LimitRange), PodSecurity (needs privileged), and nodeSelector/tolerations")
-		return nil
+		return nil, vegNSObj
 	}
 
 	ready := 0
@@ -465,13 +488,14 @@ func checkVpcEgressGateway(
 	}
 	if len(captured) > 0 {
 		r.Fail("veg-pod-captured", layer, vegRes, "VEG pod ambient capture (CRITICAL)",
-			fmt.Sprintf("%d VEG pod(s) have ambient.istio.io/redirection=enabled! ztunnel intercepts transit traffic and breaks eth0/net1 replies (TLS hangs after ClientHello)", len(captured)),
-			"Remove ambient label from VEG namespace, apply Kyverno ClusterPolicy vpc-egress-gateway-exclude-ambient (istio.io/dataplane-mode: none), and recreate VEG pods",
+			fmt.Sprintf("%d VEG pod(s) have ambient.istio.io/redirection=enabled! ztunnel intercepts transit traffic and breaks eth0/net1 replies (TLS hangs/RSTs after ClientHello)", len(captured)),
+			"Remove ambient label from VEG namespace, apply Kyverno ClusterPolicies vpc-egress-gateway-exclude-ambient (istio.io/dataplane-mode: none) and veg-namespace-no-mesh, and recreate VEG pods",
 			captured...)
 	} else {
 		r.Pass("veg-pod-captured", layer, vegRes, "VEG pod ambient exclusion",
 			fmt.Sprintf("all %d VEG pod(s) are free from ambient redirection", len(vegPods)))
 	}
+	checkVEGPodOptOutLabel(r, layer, vegRes, vegPods)
 
 	if !veg.Status.Ready || ready < len(vegPods) {
 		checkVEGPodEvents(ctx, c, r, layer, veg, subnetByName)
@@ -490,7 +514,7 @@ func checkVpcEgressGateway(
 			fmt.Sprintf("%d/%d VEG pods Ready", ready, len(vegPods)))
 	}
 
-	return vegPods
+	return vegPods, vegNSObj
 }
 
 func checkServiceEntriesAndVIPs(ctx context.Context, c *k8s.Client, r *report.Report, topo topology, logTokens *[]string) {
